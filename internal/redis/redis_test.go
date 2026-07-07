@@ -121,6 +121,129 @@ func TestPool(t *testing.T) {
 		wg.Wait()
 	})
 
+	t.Run("clients are shared per (addr, db, password)", func(t *testing.T) {
+		stopChan := make(chan struct{})
+		var wg sync.WaitGroup
+
+		port := startMockServer(stopChan, &wg)
+		addr := fmt.Sprintf("localhost:%d", port)
+
+		client1, err := NewClient(addr, 0, "", 2*time.Second)
+		assert.Nil(t, err)
+		client2, err := NewClient(addr, 0, "", 2*time.Second)
+		assert.Nil(t, err)
+		assert.Same(t, client1, client2)
+
+		// a different db gets its own client
+		client3, err := NewClient(addr, 1, "", 2*time.Second)
+		assert.Nil(t, err)
+		assert.NotSame(t, client1, client3)
+
+		// a different timeout gets its own client, preserving per-middleware
+		// command deadlines
+		client5, err := NewClient(addr, 0, "", 5*time.Second)
+		assert.Nil(t, err)
+		assert.NotSame(t, client1, client5)
+		defer client5.Close()
+
+		// closing evicts from the registry so the next NewClient starts fresh
+		client1.Close()
+		client4, err := NewClient(addr, 0, "", 2*time.Second)
+		assert.Nil(t, err)
+		assert.NotSame(t, client1, client4)
+
+		// a shared client still works after a reload-style re-acquisition
+		err = client4.Ping()
+		assert.Nil(t, err)
+
+		client3.Close()
+		client4.Close()
+
+		close(stopChan)
+		wg.Wait()
+	})
+
+	t.Run("connections are dialed lazily", func(t *testing.T) {
+		// no server is listening on this address; client creation must still
+		// succeed because nothing is dialed until first use
+		client, err := NewClient("localhost:1", 0, "", 100*time.Millisecond)
+		assert.NotNil(t, client)
+		assert.Nil(t, err)
+
+		// the eager implementation prepopulated the pool at construction;
+		// the lazy one must hold zero connections until first use
+		assert.Equal(t, 0, len(client.(*ClientImpl).conns))
+
+		err = client.Ping()
+		assert.NotNil(t, err)
+
+		client.Close()
+	})
+
+	t.Run("broken connections are not returned to the pool", func(t *testing.T) {
+		stopChan := make(chan struct{})
+		var wg sync.WaitGroup
+
+		port := startMockServer(stopChan, &wg)
+
+		client, err := NewClient(fmt.Sprintf("localhost:%d", port), 0, "", 2*time.Second)
+		assert.Nil(t, err)
+
+		// prime the pool with one healthy connection
+		err = client.Ping()
+		assert.Nil(t, err)
+
+		// break the pooled connection
+		impl := client.(*ClientImpl)
+		assert.Equal(t, 1, len(impl.conns))
+		conn := <-impl.conns
+		conn.Close()
+		impl.conns <- conn
+
+		// the failing command must discard the broken connection, not repool it
+		err = client.Ping()
+		assert.NotNil(t, err)
+		assert.Equal(t, 0, len(impl.conns))
+
+		client.Close()
+
+		close(stopChan)
+		wg.Wait()
+	})
+
+	t.Run("script runs are safe under concurrent requests", func(t *testing.T) {
+		stopChan := make(chan struct{})
+		var wg sync.WaitGroup
+
+		port := startMockServer(stopChan, &wg)
+
+		client, err := NewClient(fmt.Sprintf("localhost:%d", port), 0, "", 2*time.Second)
+		assert.Nil(t, err)
+
+		// one ScriptImpl serves every concurrent request of a middleware;
+		// exercise the sha-caching path from many goroutines so -race guards
+		// the synchronization
+		script := client.NewScript("return 'aaa'")
+		var runners sync.WaitGroup
+		for i := 0; i < 20; i++ {
+			runners.Add(1)
+			go func() {
+				defer runners.Done()
+				for j := 0; j < 10; j++ {
+					res, err := script.Run([]string{})
+					assert.Nil(t, err)
+					assert.Equal(t, "aaa", res)
+				}
+			}()
+		}
+		runners.Wait()
+
+		client.Close()
+
+		close(stopChan)
+		wg.Wait()
+	})
+
 	t.Run("happy path: run script", func(t *testing.T) {
 		stopChan := make(chan struct{})
 		var wg sync.WaitGroup

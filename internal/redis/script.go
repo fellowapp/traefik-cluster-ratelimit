@@ -3,6 +3,7 @@ package redis
 import (
 	"fmt"
 	"strings"
+	"sync"
 )
 
 type Script interface {
@@ -10,8 +11,12 @@ type Script interface {
 }
 
 type ScriptImpl struct {
-	client    *ClientImpl
-	script    string
+	client *ClientImpl
+	script string
+
+	// one ScriptImpl serves every concurrent request of its middleware, so
+	// the cached sha must be synchronized
+	mu        sync.Mutex
 	scriptSha string
 }
 
@@ -25,32 +30,45 @@ func (r *ClientImpl) NewScript(script string) Script {
 	return rs
 }
 
+func (rs *ScriptImpl) sha() string {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	return rs.scriptSha
+}
+
+func (rs *ScriptImpl) setSha(sha string) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	rs.scriptSha = sha
+}
+
 func (rs *ScriptImpl) Run(keys []string, args ...interface{}) (interface{}, error) {
 	conn, err := rs.client.get()
 	if err != nil {
 		return "", err
 	}
-	defer rs.client.put(conn)
 
 	argsarray, err := convertToStringArray(args)
 	if err != nil {
+		rs.client.put(conn)
 		return "", err
 	}
 
-	params := []string{"EVALSHA", rs.scriptSha}
+	sha := rs.sha()
+
+	params := []string{"EVALSHA", sha}
 	params = append(params, fmt.Sprintf("%d", len(keys)))
 	params = append(params, keys...)
 	params = append(params, argsarray...)
 
-	present := false
-	if rs.scriptSha != "" {
+	if sha != "" {
 		res, err := sendCommand(conn, rs.client.connectionTimeout, params...)
 		if err != nil {
-			// let's reset the conn
+			// the connection is broken; discard it instead of repooling
 			conn.Close()
-			conn = nil
 			return "", err
 		}
+		rs.client.put(conn)
 		if res.Success == RESP_SUCCESS_WITH_RESULT {
 			return res.Result, nil
 		}
@@ -64,36 +82,35 @@ func (rs *ScriptImpl) Run(keys []string, args ...interface{}) (interface{}, erro
 		}
 	}
 
-	// the script was not present, let's load it and runs it
-	if !present {
-		res, err := sendCommand(conn, rs.client.connectionTimeout, "SCRIPT", "LOAD", rs.script)
-		if err != nil {
-			// let's reset the conn
-			conn.Close()
-			conn = nil
-			return "", err
-		}
-		// sha
-		if len(res.Result.(string)) == 40 {
-			rs.scriptSha = res.Result.(string)
-		} else {
-			return "", fmt.Errorf("not able to load script: %s", res.Result)
-		}
+	// the script was not present, let's load it and run it
+	res, err := sendCommand(conn, rs.client.connectionTimeout, "SCRIPT", "LOAD", rs.script)
+	if err != nil {
+		// the connection is broken; discard it instead of repooling
+		conn.Close()
+		return "", err
+	}
+	// sha
+	if len(res.Result.(string)) == 40 {
+		sha = res.Result.(string)
+		rs.setSha(sha)
+	} else {
+		rs.client.put(conn)
+		return "", fmt.Errorf("not able to load script: %s", res.Result)
 	}
 
-	params = []string{"EVALSHA", rs.scriptSha}
+	params = []string{"EVALSHA", sha}
 	params = append(params, fmt.Sprintf("%d", len(keys)))
 	params = append(params, keys...)
 	params = append(params, argsarray...)
 
 	// run the script
-	res, err := sendCommand(conn, rs.client.connectionTimeout, params...)
+	res, err = sendCommand(conn, rs.client.connectionTimeout, params...)
 	if err != nil {
-		// let's reset the conn
+		// the connection is broken; discard it instead of repooling
 		conn.Close()
-		conn = nil
 		return "", err
 	}
+	rs.client.put(conn)
 	if res.Success == RESP_SUCCESS_WITH_RESULT {
 		return res.Result, nil
 	}

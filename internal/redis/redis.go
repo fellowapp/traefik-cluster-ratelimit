@@ -11,52 +11,71 @@ import (
 	"time"
 )
 
-// minimum redis connection pool size
-const MAX_ACTIVE = 5
+// maximum number of idle connections kept per client
+const MAX_IDLE = 5
 
 type Client interface {
+	// Close tears down the client for every holder: clients are shared
+	// across middleware instances (see NewClient), so Close must only be
+	// used where the caller owns all references, e.g. tests.
 	Close()
 	Ping() error
 	Del(key string) error
 	NewScript(script string) Script
 }
 
+// Traefik rebuilds its middleware chain (and therefore re-instantiates this
+// plugin) on every dynamic configuration reload. Without sharing, each
+// rate-limit middleware dialed its own pool on every reload and orphaned the
+// previous one, holding thousands of mostly idle connections against the
+// shared Redis. The registry hands the same client to every middleware
+// configured with the same address, db, and password, across reloads.
+var (
+	registryMu sync.Mutex
+	registry   = make(map[string]*ClientImpl)
+)
+
 type ClientImpl struct {
 	mu                sync.Mutex
 	conns             chan net.Conn
 	addr              string
-	maxActive         int
+	maxIdle           int
 	dialTimeout       time.Duration
 	auth              string
 	db                int
 	connectionTimeout time.Duration
+	closed            bool
+	registryKey       string
 }
 
-// NewClient initializes a new redis cleint with connection pool
+// NewClient returns the shared redis client for this (addr, db, password,
+// timeout), creating it if needed. Connections are dialed lazily on first
+// use: most middleware instances never see traffic, and eager dialing
+// multiplied by configuration reloads was the dominant source of connection
+// churn.
 func NewClient(addr string, db uint, authpassword string, connectionTimeout time.Duration) (Client, error) {
-	maxActive := MAX_ACTIVE
+	// the timeout is part of the key so middlewares configured with
+	// different timeouts keep their own command deadlines, as before sharing
+	key := fmt.Sprintf("%s|%d|%s|%s", addr, db, authpassword, connectionTimeout)
 
-	if maxActive <= 0 {
-		return nil, errors.New("maxActive must be greater than 0")
+	registryMu.Lock()
+	defer registryMu.Unlock()
+
+	if existing, ok := registry[key]; ok {
+		return existing, nil
 	}
 
 	r := &ClientImpl{
-		conns:             make(chan net.Conn, maxActive),
+		conns:             make(chan net.Conn, MAX_IDLE),
 		addr:              addr,
-		maxActive:         maxActive,
+		maxIdle:           MAX_IDLE,
 		dialTimeout:       connectionTimeout * 2,
 		auth:              authpassword,
 		connectionTimeout: connectionTimeout,
 		db:                int(db),
+		registryKey:       key,
 	}
-
-	// Prepopulate the pool with connections
-	for i := 0; i < maxActive; i++ {
-		conn, err := r.newConn()
-		if err == nil {
-			r.conns <- conn
-		}
-	}
+	registry[key] = r
 
 	return r, nil
 }
@@ -69,17 +88,21 @@ func (r *ClientImpl) newConn() (net.Conn, error) {
 	if r.auth != "" {
 		resp, err := sendCommand(conn, r.connectionTimeout, "AUTH", r.auth)
 		if err != nil {
+			conn.Close()
 			return nil, err
 		}
 		if resp.Success != RESP_SUCCESS || resp.Result != "OK" {
+			conn.Close()
 			return nil, fmt.Errorf("not able to authenticate (%s)", resp.Result)
 		}
 	}
 	resp, err := sendCommand(conn, r.connectionTimeout, "SELECT", fmt.Sprintf("%d", r.db))
 	if err != nil {
+		conn.Close()
 		return nil, err
 	}
 	if resp.Success != RESP_SUCCESS || resp.Result != "OK" {
+		conn.Close()
 		return nil, fmt.Errorf("not able to select db %d (%s)", r.db, resp.Result)
 	}
 	return conn, nil
@@ -89,14 +112,18 @@ func (r *ClientImpl) newConn() (net.Conn, error) {
 func (r *ClientImpl) get() (net.Conn, error) {
 	select {
 	case conn := <-r.conns:
-		return conn, nil
+		// a closed pool channel yields nil; fall through and dial
+		if conn != nil {
+			return conn, nil
+		}
 	default:
-		conn, err := r.newConn()
-		return conn, err
 	}
+	return r.newConn()
 }
 
-// Put returns a connection back to the pool
+// Put returns a healthy connection back to the pool. Connections that saw a
+// transport error must be Closed by the caller instead of returned: a closed
+// connection put back in the pool poisons it for every later command.
 func (r *ClientImpl) put(conn net.Conn) error {
 	if conn == nil {
 		return errors.New("nil connection cannot be added to the pool")
@@ -105,8 +132,8 @@ func (r *ClientImpl) put(conn net.Conn) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	// If the pool is full, just close the connection
-	if len(r.conns) >= r.maxActive {
+	// If the client is closed or the pool is full, just close the connection
+	if r.closed || len(r.conns) >= r.maxIdle {
 		conn.Close()
 		return nil
 	}
@@ -115,10 +142,22 @@ func (r *ClientImpl) put(conn net.Conn) error {
 	return nil
 }
 
-// Close closes all the connections in the pool
+// Close closes all the connections in the pool and removes the client from
+// the shared registry so a later NewClient starts fresh.
 func (r *ClientImpl) Close() {
+	registryMu.Lock()
+	if registry[r.registryKey] == r {
+		delete(registry, r.registryKey)
+	}
+	registryMu.Unlock()
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	if r.closed {
+		return
+	}
+	r.closed = true
 
 	close(r.conns)
 	for conn := range r.conns {
@@ -305,15 +344,14 @@ func (r *ClientImpl) Ping() error {
 	if err != nil {
 		return err
 	}
-	defer r.put(conn)
 
 	res, err := sendCommand(conn, r.connectionTimeout, "PING")
 	if err != nil {
-		// let's reset the conn
+		// the connection is broken; discard it instead of repooling
 		conn.Close()
-		conn = nil
 		return err
 	}
+	r.put(conn)
 
 	if res.Success != RESP_SUCCESS && res.Result != "PONG" {
 		return fmt.Errorf("PING result error: %s", res.Result)
@@ -326,15 +364,14 @@ func (r *ClientImpl) Del(key string) error {
 	if err != nil {
 		return err
 	}
-	defer r.put(conn)
 
 	res, err := sendCommand(conn, r.connectionTimeout, "DEL", key)
 	if err != nil {
-		// let's reset the conn
+		// the connection is broken; discard it instead of repooling
 		conn.Close()
-		conn = nil
 		return err
 	}
+	r.put(conn)
 
 	if res.Success != RESP_SUCCESS && res.Result != "OK" {
 		return fmt.Errorf("DEL result error: %s", res.Result)
